@@ -9,6 +9,7 @@
 #include <QProcess>
 #include <QStandardPaths>
 #include <QTimer>
+#include <QWidget>
 #include "config.h"
 #include "util/util.h"
 #include <iostream>
@@ -73,7 +74,15 @@ void Application::initialize()
     }
 
     ComponentManager::instance().initializeNavigationComponent();
-    ComponentManager::instance().platformController()->executeShellCommandAsync("/etc/init.d/S01splash stop");
+
+    // The boot logo is drawn in a loop until it is stopped. One frame may still be on its way: end it too,
+    // then repaint what the logo covered.
+    auto repaint = [](const QString&) {
+        for (auto widget : QApplication::topLevelWidgets()) widget->update();
+    };
+    handleFuture<QString>(ComponentManager::instance().platformController()->executeShellCommandAsync(
+                              "/etc/init.d/S03splash stop; killall -9 gst-launch-1.0; true"),
+                          repaint, this, repaint);
 
     startScreenStream();
 }
