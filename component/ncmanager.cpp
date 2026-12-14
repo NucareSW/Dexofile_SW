@@ -230,7 +230,7 @@ void NcManager::updateCalibFromRawPeak(Calibration *calib, const Coeffcients &fo
     bool needUpdate = ratio == 0;
     if (!needUpdate) {
         for (nucare::uint i = 0; i < foundPeaks.size(); i++) {
-            if (((int) chPeaks[i] * ratio) != (int) foundPeaks[i]) {
+            if (qRound(chPeaks[i] * ratio) != qRound(foundPeaks[i])) {
                 needUpdate = true;
                 break;
             }
