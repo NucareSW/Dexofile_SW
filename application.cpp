@@ -99,10 +99,15 @@ void Application::startScreenStream()
     process->setProcessChannelMode(QProcess::MergedChannels);
     m_screenStream = process;
     connect(process, &QProcess::readyRead, this, &Application::readScreenStream);
-    connect(process, &QProcess::started, this, &Application::sendMeasurementState);
+    connect(process, &QProcess::started, this, [this]() {
+        m_spectrumWanted = false;
+        sendMeasurementState();
+        writeScreenStream("calibration " + m_calibration);
+    });
 
     // --exit-with-parent: the script also ends if the app is killed or crashes
-    auto start = [process, script]() { process->start("python3", {script, "--exit-with-parent"}); };
+    const QString dbPath = ComponentManager::instance().dataDir() + "/NDT.db";
+    auto start = [process, script, dbPath]() { process->start("python3", {script, "--exit-with-parent", "--db", dbPath}); };
     connect(process, &QProcess::stateChanged, process, [process, start](QProcess::ProcessState state) {
         if (state == QProcess::NotRunning) {
             logW() << "[ScreenStream] stopped, restart in 10 seconds";
@@ -121,6 +126,8 @@ void Application::readScreenStream()
             emit measurementStartRequested();
         } else if (line == "@stop") {
             emit measurementStopRequested();
+        } else if (line.startsWith("@spectrum ")) {
+            m_spectrumWanted = line.endsWith(" on");
         }
     }
 }
@@ -133,9 +140,24 @@ void Application::setMeasurementState(const QString& state)
 
 void Application::sendMeasurementState()
 {
-    if (m_screenStream && m_screenStream->state() == QProcess::Running) {
-        m_screenStream->write(m_measurementState.toUtf8() + '\n');
-    }
+    writeScreenStream("state " + m_measurementState.toUtf8());
+}
+
+void Application::sendSpectrum(const QByteArray& json)
+{
+    writeScreenStream("spectrum " + json);
+}
+
+void Application::setCalibration(const QByteArray& json)
+{
+    if (json == m_calibration) return;
+    m_calibration = json;
+    writeScreenStream("calibration " + m_calibration);
+}
+
+void Application::writeScreenStream(const QByteArray& line)
+{
+    if (m_screenStream && m_screenStream->state() == QProcess::Running) m_screenStream->write(line + '\n');
 }
 
 } // namespace nucare

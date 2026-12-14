@@ -21,9 +21,12 @@ Text Messages (JSON):
   Client -> Server:            {"cmd": "keyframe"}       -> triggers immediate full keyframe
   Client -> Server:            {"cmd": "start"|"stop"}   -> starts / stops the measurement
   Server -> Client:            {"state": "Idle"}         -> measurement state, null if NDT is not connected
+  Client -> Server:            {"cmd": "events", "before": <id or null>} -> {"events": [...], "more": bool}, newest first
+  Client -> Server:            {"cmd": "event", "id": <id>}  -> {"event": {...}} with its spectrum
+  Client -> Server:            {"cmd": "spectrum", "on": bool} -> {"live": {...}} every second while on
 
-With --exit-with-parent, NDT is at the other end of stdin / stdout: it writes the measurement state as a
-line to stdin, and reads the lines "@start" and "@stop" from stdout.
+With --exit-with-parent, NDT is at the other end of stdin / stdout. It writes the lines "state <name>",
+"calibration <json>" and "spectrum <json>" to stdin, and reads the lines "@start", "@stop" and "@spectrum on|off" from stdout.
 """
 
 import argparse
@@ -51,6 +54,7 @@ TYPE_DELTA = 2
 ENC_RAW = 0
 ENC_ZLIB = 1
 VIEWER_TIMEOUT_S = 150
+EVENT_PAGE_SIZE = 50
 
 MDNS_GROUP = "224.0.0.251"
 MDNS_PORT = 5353
@@ -70,6 +74,7 @@ HTML_VIEWER = r"""<!DOCTYPE html>
 <title>Dexofile — Live Screen</title>
 <style>
   :root {
+    color-scheme: dark;
     --bg: #0b0f17;
     --panel: #151c28;
     --border: #263246;
@@ -126,12 +131,7 @@ HTML_VIEWER = r"""<!DOCTYPE html>
     background: #000;
     border-radius: 10px;
     box-shadow: 0 12px 36px rgba(0, 0, 0, 0.65), 0 0 0 1px var(--border);
-    image-rendering: pixelated;
-    image-rendering: crisp-edges;
     transition: transform 0.15s ease;
-  }
-  canvas.smooth {
-    image-rendering: auto;
   }
   #overlay {
     position: absolute; inset: 0;
@@ -163,6 +163,27 @@ HTML_VIEWER = r"""<!DOCTYPE html>
   button.start { background: #15803d; border-color: #15803d; color: #fff; }
   button.stop { background: #b91c1c; border-color: #b91c1c; color: #fff; }
   button:disabled { opacity: 0.35; cursor: default; }
+  #panel {
+    position: absolute; inset: 0; background: var(--bg); padding: 10px;
+    display: flex; flex-direction: column; gap: 8px;
+  }
+  #panelHead { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+  #panelTitle { font-weight: 600; font-size: 15px; margin-right: auto; }
+  #panelInfo { font-size: 12px; color: var(--muted); line-height: 1.6; font-variant-numeric: tabular-nums; }
+  #tableBox { flex: 1; min-height: 0; overflow: auto; border: 1px solid var(--border); border-radius: 8px; }
+  table { width: 100%; border-collapse: collapse; font-size: 13px; font-variant-numeric: tabular-nums; }
+  th, td { padding: 8px 10px; text-align: right; white-space: nowrap; border-bottom: 1px solid var(--border); }
+  th { position: sticky; top: 0; background: var(--panel); color: var(--muted); font-weight: 500; }
+  th:nth-child(2), td:nth-child(2), th:nth-child(5), td:nth-child(5) { text-align: left; }
+  tbody tr { cursor: pointer; }
+  tbody tr:hover, tbody tr:focus { background: var(--panel); outline: none; }
+  #btnMore { margin: 10px; }
+  #chartBox { flex: 1; min-height: 0; position: relative; background: var(--panel); border-radius: 8px; overflow: hidden; }
+  #chart { position: absolute; inset: 0; width: 100%; height: 100%; background: none; border-radius: 0; box-shadow: none; touch-action: pan-y; }
+  #tip {
+    position: absolute; top: 8px; pointer-events: none; background: #0e1420; border: 1px solid var(--border);
+    border-radius: 6px; padding: 5px 8px; font-size: 12px; white-space: nowrap; font-variant-numeric: tabular-nums;
+  }
   button.active { border-color: var(--accent); color: #93c5fd; }
 </style>
 </head>
@@ -186,16 +207,32 @@ HTML_VIEWER = r"""<!DOCTYPE html>
       <canvas id="screen" width="240" height="320"></canvas>
       <div id="overlay"><div id="overlayMsg" class="badge-msg">Connecting to device...</div></div>
     </div>
+    <section id="panel" class="hidden">
+      <div id="panelHead">
+        <button id="btnBack">&larr; Back</button>
+        <span id="panelTitle"></span>
+        <button id="btnRange">0 - 700 keV</button>
+        <button id="btnLog">Log scale</button>
+      </div>
+      <div id="panelInfo"></div>
+      <div id="tableBox">
+        <table>
+          <thead><tr><th>No</th><th>Date</th><th>Clog</th><th>Ratio</th><th>Source</th><th>Time</th><th>Avg. cps</th></tr></thead>
+          <tbody id="rows"></tbody>
+        </table>
+        <button id="btnMore" class="hidden">Show older</button>
+      </div>
+      <div id="chartBox"><canvas id="chart"></canvas><div id="tip" class="hidden"></div></div>
+    </section>
   </main>
 
   <footer>
     <button id="btnRotate">Rotate 90°</button>
-    <button id="btnScale">Smooth</button>
-    <button id="btnRefresh">Refresh</button>
-    <button id="btnPause">Pause</button>
     <button id="btnFull">Fullscreen</button>
     <button id="btnStart" class="start" disabled>Start</button>
     <button id="btnStop" class="stop" disabled>Stop</button>
+    <button id="btnEvents">Events</button>
+    <button id="btnSpectrum">Spectrum</button>
   </footer>
 
 <script>
@@ -213,9 +250,6 @@ HTML_VIEWER = r"""<!DOCTYPE html>
   const elFrame = document.getElementById('sFrame');
 
   const btnRotate = document.getElementById('btnRotate');
-  const btnScale = document.getElementById('btnScale');
-  const btnRefresh = document.getElementById('btnRefresh');
-  const btnPause = document.getElementById('btnPause');
   const btnFull = document.getElementById('btnFull');
 
   const btnStart = document.getElementById('btnStart');
@@ -233,6 +267,228 @@ HTML_VIEWER = r"""<!DOCTYPE html>
   btnStart.onclick = () => sendMeasurementCmd('start');
   btnStop.onclick = () => sendMeasurementCmd('stop');
 
+  // ---------------- Events and Spectrum, shown over the live screen
+  const $ = (id) => document.getElementById(id);
+  let view = null;        // null: live screen, 'events', 'event': spectrum of a saved event, 'live': live spectrum
+  let spectrum = null;    // {data, coef: [a, b, c] or null, lines: [keV]}
+  let lastEventId = null;
+  let logScale = true, lowRange = false;
+  let hoverX = null;
+  let plot = null;        // Geometry of the last drawing, for the hover
+
+  const send = (msg) => {
+    if (ws && ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify(msg));
+  };
+  const sourceName = (e1) => e1 === 80 ? 'Ba-133' : e1 === 122 ? 'Eu-152' : '-';
+  const dateText = (iso) => (iso || '-').slice(0, 19).replace('T', ' ');
+  const duration = (s) => s >= 60 ? `${Math.floor(s / 60)} min${s % 60 ? ` ${Math.round(s % 60)} s` : ''}` : `${Math.round(s)} s`;
+  const fixed = (v, n) => v === null || v === undefined || v === '' ? '-' : Number(v).toFixed(n);
+
+  // Every view is a step in the browser history, so its back button (or the phone's) works like Back
+  function go(next, id = null) {
+    history.pushState({ view: next, id }, '');
+    openView(next, id);
+  }
+  window.onpopstate = (ev) => openView(ev.state ? ev.state.view : null, ev.state ? ev.state.id : null);
+  // Older pages of the list are kept when coming back from an event
+  const keepList = () => $('rows').rows.length > 50;
+
+  function openView(next, id) {
+    view = next;
+    lastEventId = id;
+    spectrum = null;
+    hoverX = null;
+    const chart = view === 'event' || view === 'live';
+    $('panel').classList.toggle('hidden', !view);
+    $('tableBox').classList.toggle('hidden', view !== 'events');
+    $('chartBox').classList.toggle('hidden', !chart);
+    $('panelInfo').classList.toggle('hidden', !chart);
+    $('btnLog').classList.toggle('hidden', !chart);
+    $('btnRange').classList.toggle('hidden', !chart);
+    $('btnEvents').classList.toggle('primary', view === 'events' || view === 'event');
+    $('btnSpectrum').classList.toggle('primary', view === 'live');
+    $('btnRotate').classList.toggle('hidden', !!view);
+    $('panelTitle').textContent = view === 'events' ? 'Events' : view === 'live' ? 'Live spectrum' : `Event ${id}`;
+    $('panelInfo').textContent = 'Loading...';
+    reloadView();
+    if (chart) drawChart();
+  }
+  function subscribe() {
+    send({ cmd: 'spectrum', on: view === 'live' && !document.hidden });
+  }
+  function reloadView() {     // Also after a reconnect
+    if (view === 'events' && !keepList()) send({ cmd: 'events', before: null });
+    if (view === 'event' && !spectrum) send({ cmd: 'event', id: lastEventId });
+    subscribe();
+  }
+
+  $('btnEvents').onclick = () => go(view === 'events' ? null : 'events');
+  $('btnSpectrum').onclick = () => go(view === 'live' ? null : 'live');
+  $('btnBack').onclick = () => history.back();
+  $('btnMore').onclick = () => send({ cmd: 'events', before: Number($('rows').lastElementChild.dataset.id) });
+  $('btnLog').onclick = () => { logScale = !logScale; $('btnLog').textContent = logScale ? 'Log scale' : 'Linear scale'; drawChart(); };
+  $('btnRange').onclick = () => { lowRange = !lowRange; $('btnRange').textContent = lowRange ? 'Full range' : '0 - 700 keV'; drawChart(); };
+
+  const openEvent = (id) => go('event', id);
+
+  function showEvents(msg) {
+    if (view !== 'events') return;
+    const body = $('rows');
+    if (msg.before === null) body.replaceChildren();
+    for (const e of msg.events) {
+      const row = body.insertRow();
+      row.dataset.id = e.id;
+      row.tabIndex = 0;
+      row.onclick = () => openEvent(e.id);
+      row.onkeydown = (ev) => { if (ev.key === 'Enter') openEvent(e.id); };
+      for (const text of [e.id, dateText(e.start).slice(0, 16), fixed(e.clog, 1) + ' mm',
+                          fixed(e.ratio * 100, 0) + '%', sourceName(e.e1), duration(e.seconds), fixed(e.cps, 1)]) {
+        row.insertCell().textContent = text;
+      }
+    }
+    $('btnMore').classList.toggle('hidden', !msg.more);
+    $('panelTitle').textContent = body.rows.length ? 'Events' : 'No saved events';
+  }
+
+  function showEvent(e) {
+    if (view !== 'event' || (e && e.id !== lastEventId)) return;
+    if (!e) { $('panelInfo').textContent = 'This event does not exist any more'; return; }
+    const total = e.spectrum ? e.spectrum.split(',').map(Number) : [];
+    $('panelInfo').textContent =
+      `${dateText(e.start)}, ${duration(e.seconds)} | ${sourceName(e.e1)} | Avg. ${fixed(e.cps, 1)} cps | ` +
+      `Clog ${fixed(e.clog, 1)} mm (${fixed(e.ratio * 100, 0)}%) | ` +
+      `Net cps at ${e.e1} / ${e.e2} keV: ${fixed(e.net1, 2)} / ${fixed(e.net2, 2)} | ` +
+      `Pipe: ${e.material}, ${fixed(e.diameter, 0)} mm, wall ${fixed(e.thickness, 1)} mm` +
+      (total.length ? '' : ' | No spectrum saved');
+    spectrum = total.length ? {
+      data: total, coef: e.coef, lines: [e.e1, e.e2],
+    } : null;
+    drawChart();
+  }
+
+  function showLive(s) {
+    if (view !== 'live') return;
+    if (!s) { $('panelInfo').textContent = 'No data from the detector'; return; }
+    $('panelTitle').textContent = s.measuring ? 'Live spectrum: measurement' : 'Live spectrum: last second';
+    $('panelInfo').textContent = (s.measuring ? `${duration(s.seconds)} of ${duration(s.target)} | ` : 'Press Start to add up a measurement | ') +
+      `${fixed(s.cps, 0)} cps | Total ${Math.round(s.total).toLocaleString('en')} counts`;
+    spectrum = s;
+    drawChart();
+  }
+
+  const energyOf = (ch) => {
+    const c = spectrum.coef;
+    return c ? c[0] * ch * ch + c[1] * ch + c[2] : ch;
+  };
+  function niceStep(max, count) {
+    const raw = max / count, p = Math.pow(10, Math.floor(Math.log10(raw)));
+    return [1, 2, 2.5, 5, 10].find((m) => m * p >= raw) * p;
+  }
+
+  function drawChart() {
+    const chart = $('chart'), g = chart.getContext('2d');
+    const width = chart.clientWidth, height = chart.clientHeight, dpr = window.devicePixelRatio || 1;
+    if (!width || !height) return;
+    chart.width = width * dpr;
+    chart.height = height * dpr;
+    g.scale(dpr, dpr);
+    $('tip').classList.add('hidden');
+    plot = null;
+    if (!spectrum || !spectrum.data.length) return;
+
+    const keV = !!spectrum.coef, data = spectrum.data;
+    // keep the axis the same from one second to the next: it only depends on the data's full range
+    const left = 52, right = width - 14, top = 26, bottom = height - 36;
+    const fullMax = energyOf(data.length - 1);
+    const xMax = lowRange ? Math.min(keV ? 700 : 200, fullMax) : fullMax;
+    const points = [];
+    for (let ch = 0; ch < data.length; ch++) {
+      const e = energyOf(ch);
+      if (e >= 0 && e <= xMax) points.push({ ch, e, v: data[ch] });
+    }
+    const peak = Math.max(1, ...points.map((p) => p.v));
+    const x = (e) => left + e / xMax * (right - left);
+    let y, ticks = [];
+    if (logScale) {
+      const top10 = Math.max(1, Math.log10(peak) * 1.05), low = Math.log10(0.5);
+      y = (v) => bottom - (Math.log10(Math.max(v, 0.5)) - low) / (top10 - low) * (bottom - top);
+      for (let p = 0; p <= top10; p++) ticks.push(Math.pow(10, p));
+    } else {
+      const step = niceStep(peak * 1.05, 5);
+      y = (v) => bottom - v / (peak * 1.05) * (bottom - top);
+      for (let v = 0; v <= peak * 1.05; v += step) ticks.push(v);
+    }
+
+    g.font = '11px system-ui, sans-serif';
+    g.lineWidth = 1;
+    g.textAlign = 'right';
+    g.textBaseline = 'middle';
+    for (const v of ticks) {
+      g.strokeStyle = '#222d40';
+      g.beginPath(); g.moveTo(left, Math.round(y(v)) + 0.5); g.lineTo(right, Math.round(y(v)) + 0.5); g.stroke();
+      g.fillStyle = '#8fa1bc';
+      g.fillText(v >= 1e4 ? (v / 1000).toLocaleString('en') + 'k' : v.toLocaleString('en'), left - 6, y(v));
+    }
+    g.textAlign = 'center';
+    g.textBaseline = 'top';
+    const xStep = niceStep(xMax, Math.max(3, Math.floor((right - left) / 90)));
+    for (let e = 0; e <= xMax; e += xStep) g.fillText(Math.round(e).toLocaleString('en'), x(e), bottom + 6);
+    g.textAlign = 'right';
+    g.fillText(keV ? 'Energy (keV)' : 'Channel', right, bottom + 20);
+    g.textAlign = 'left';
+    g.fillText('Counts', left, 6);
+
+    // Expected lines of the source
+    if (keV) {
+      let labelEnd = -1;
+      for (const e of spectrum.lines) {
+        if (!(e > 0 && e <= xMax)) continue;
+        const px = Math.round(x(e)) + 0.5, text = `${e} keV`;
+        g.strokeStyle = '#8fa1bc';
+        g.setLineDash([3, 4]);
+        g.beginPath(); g.moveTo(px, top); g.lineTo(px, bottom); g.stroke();
+        g.setLineDash([]);
+        const tx = Math.max(px + 4, labelEnd + 8);
+        g.fillStyle = '#e6edf7';
+        g.fillText(text, tx, top);
+        labelEnd = tx + g.measureText(text).width;
+      }
+    }
+
+    g.beginPath();
+    points.forEach((p, i) => i ? g.lineTo(x(p.e), y(p.v)) : g.moveTo(x(p.e), y(p.v)));
+    g.strokeStyle = '#3b82f6';
+    g.lineWidth = 1.5;
+    g.lineJoin = 'round';
+    g.stroke();
+    if (points.length) {
+      g.lineTo(x(points[points.length - 1].e), bottom);
+      g.lineTo(x(points[0].e), bottom);
+      g.fillStyle = 'rgba(59, 130, 246, 0.15)';
+      g.fill();
+    }
+
+    plot = { points, x };
+    if (hoverX === null || !points.length) return;
+    const p = points.reduce((a, b) => Math.abs(x(b.e) - hoverX) < Math.abs(x(a.e) - hoverX) ? b : a);
+    g.strokeStyle = '#8fa1bc';
+    g.lineWidth = 1;
+    g.beginPath(); g.moveTo(x(p.e), top); g.lineTo(x(p.e), bottom); g.stroke();
+    g.fillStyle = '#3b82f6';
+    g.strokeStyle = '#151c28';
+    g.lineWidth = 2;
+    g.beginPath(); g.arc(x(p.e), y(p.v), 4.5, 0, 7); g.fill(); g.stroke();
+    const tip = $('tip');
+    tip.textContent = `${keV ? Math.round(p.e) + ' keV, ' : ''}channel ${p.ch}: ${Number(p.v.toFixed(1)).toLocaleString('en')} counts`;
+    tip.classList.remove('hidden');
+    const tx = x(p.e) + 12;
+    tip.style.left = Math.max(4, tx + tip.offsetWidth > width ? x(p.e) - 12 - tip.offsetWidth : tx) + 'px';
+    tip.style.top = '40px';
+  }
+  $('chart').onpointermove = $('chart').onpointerdown = (ev) => { hoverX = ev.offsetX; drawChart(); };
+  $('chart').onpointerleave = () => { hoverX = null; drawChart(); };
+  window.addEventListener('resize', () => { if (view) drawChart(); });
+
   // Precompute RGB565 -> 32-bit little-endian ABGR lookup table (instant pixel conversion!)
   const rgb565Lut = new Uint32Array(65536);
   for (let c = 0; c < 65536; c++) {
@@ -248,8 +504,6 @@ HTML_VIEWER = r"""<!DOCTYPE html>
   let imgU32 = new Uint32Array(imgData.data.buffer);
 
   let rotation = parseInt(localStorage.getItem('fb_rot') || '0', 10) % 360;
-  let smooth = localStorage.getItem('fb_smooth') !== '0';  // Smooth unless the user chose crisp
-  let paused = false;
   let ws = null;
   let reconnectTimer = null;
   let pingTimer = null;
@@ -273,9 +527,6 @@ HTML_VIEWER = r"""<!DOCTYPE html>
     canvas.style.width = drawW + 'px';
     canvas.style.height = drawH + 'px';
     canvas.style.transform = `rotate(${rotation}deg)`;
-    canvas.classList.toggle('smooth', smooth);
-    btnScale.textContent = smooth ? 'Smooth' : 'Crisp Pixel';
-    btnScale.classList.toggle('active', !smooth);
   }
 
   window.addEventListener('resize', applyLayout);
@@ -285,24 +536,6 @@ HTML_VIEWER = r"""<!DOCTYPE html>
     rotation = (rotation + 90) % 360;
     localStorage.setItem('fb_rot', String(rotation));
     applyLayout();
-  };
-  btnScale.onclick = () => {
-    smooth = !smooth;
-    localStorage.setItem('fb_smooth', smooth ? '1' : '0');
-    applyLayout();
-  };
-  btnRefresh.onclick = () => {
-    if (ws && ws.readyState === WebSocket.OPEN) {
-      ws.send(JSON.stringify({ cmd: 'keyframe' }));
-    }
-  };
-  btnPause.onclick = () => {
-    paused = !paused;
-    btnPause.textContent = paused ? 'Resume' : 'Pause';
-    btnPause.classList.toggle('primary', paused);
-    if (!paused && ws && ws.readyState === WebSocket.OPEN) {
-      ws.send(JSON.stringify({ cmd: 'keyframe' }));
-    }
   };
   btnFull.onclick = () => {
     const el = document.documentElement;
@@ -328,7 +561,7 @@ HTML_VIEWER = r"""<!DOCTYPE html>
   }
 
   async function processBinaryFrame(arrayBuf) {
-    if (paused || arrayBuf.byteLength < 12) return;
+    if (arrayBuf.byteLength < 12) return;
     bytesInSec += arrayBuf.byteLength;
 
     const dv = new DataView(arrayBuf);
@@ -412,6 +645,7 @@ HTML_VIEWER = r"""<!DOCTYPE html>
         }
       }, 2000);
       ws.send(JSON.stringify({ ping: Date.now() }));
+      reloadView();
     };
 
     ws.onmessage = (ev) => {
@@ -423,6 +657,18 @@ HTML_VIEWER = r"""<!DOCTYPE html>
             elRtt.textContent = Math.max(1, Date.now() - msg.pong);
           } else if ('state' in msg) {
             setMeasurement(msg.state);
+            // A measurement was just saved. Keep the list if older pages are open
+            if (msg.state === 'Completed' && view === 'events' && !keepList()) {
+              send({ cmd: 'events', before: null });
+            }
+          } else if ('live' in msg) {
+            showLive(msg.live);
+          } else if (msg.events) {
+            showEvents(msg);
+          } else if ('event' in msg) {
+            showEvent(msg.event);
+          } else if (msg.dbError) {
+            $(view === 'events' ? 'panelTitle' : 'panelInfo').textContent = msg.dbError;
           } else if (msg.hello) {
             if (msg.name) {
               deviceName = msg.name;
@@ -463,11 +709,13 @@ HTML_VIEWER = r"""<!DOCTYPE html>
   }
 
   document.addEventListener('visibilitychange', () => {
+    subscribe();
     if (!document.hidden && ws && ws.readyState === WebSocket.OPEN) {
       ws.send(JSON.stringify({ cmd: 'keyframe' }));
     }
   });
 
+  if (history.state && history.state.view) openView(history.state.view, history.state.id);  // Page was reloaded
   connect();
 })();
 </script>
@@ -531,6 +779,17 @@ def is_trusted_origin(origin: str, names) -> bool:
         return True
     except ValueError:
         return False
+
+
+async def query_db(db_path: str, sql: str) -> list:
+    """Read-only query by the sqlite3 tool: the Python of the device has no sqlite3 module."""
+    proc = await asyncio.create_subprocess_exec(
+        "sqlite3", "-readonly", "-json", "-cmd", ".timeout 2000", db_path, sql,
+        stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
+    out, err = await proc.communicate()
+    if proc.returncode != 0:
+        raise RuntimeError(err.decode("utf-8", "replace").strip())
+    return json.loads(out) if out.strip() else []
 
 
 def pack_video_packet(ftype: int, enc: int, x: int, y: int, w: int, h: int, seq: int, payload: bytes) -> bytes:
@@ -651,6 +910,7 @@ class WSClient:
         self.peer = peer
         self.use_zlib = use_zlib
         self.can_control = can_control
+        self.wants_spectrum = False
         self.needs_keyframe = True
         self.closed = False
         self._drain_lock = asyncio.Lock()
@@ -694,10 +954,13 @@ class WSClient:
 
 
 class FramebufferStreamer:
-    def __init__(self, fb_path: str, fps: float, zlib_level: int):
+    def __init__(self, fb_path: str, fps: float, zlib_level: int, db_path: str | None = None):
         self.fb_path = fb_path
         self.fps = fps
         self.zlib_level = zlib_level
+        self.db_path = db_path
+        self.spectrum_on = False
+        self.calibration = None  # Energy calibration in use: [a, b, c]
         self.info = probe_fb(fb_path)
         self.clients: set[WSClient] = set()
         self.start_time = time.monotonic()
@@ -707,18 +970,79 @@ class FramebufferStreamer:
         self.mdns: MdnsResponder | None = None
         self.measurement_state: str | None = None  # None: not started by NDT, no control
 
-    async def read_measurement_state(self):
-        """NDT writes one line to stdin every time the measurement state changes."""
-        reader = asyncio.StreamReader()
+    async def read_ndt(self):
+        """Lines of NDT: the measurement state when it changes, and the live spectrum while it is on."""
+        reader = asyncio.StreamReader(limit=1 << 20)
         await asyncio.get_running_loop().connect_read_pipe(
             lambda: asyncio.StreamReaderProtocol(reader), sys.stdin)
         while line := await reader.readline():
-            self.measurement_state = line.decode("utf-8", "replace").strip() or None
-            for client in list(self.clients):
-                self.send_measurement_state(client)
+            kind, _, value = line.decode("utf-8", "replace").strip().partition(" ")
+            if kind == "state":
+                self.measurement_state = value
+                for client in list(self.clients):
+                    self.send_measurement_state(client)
+            elif kind == "calibration":
+                self.calibration = json.loads(value)
+            elif kind == "spectrum":
+                for client in list(self.clients):
+                    if client.wants_spectrum and not client.is_congested():
+                        client.send_text('{"live": ' + value + '}')
 
     def send_measurement_state(self, client):
         client.send_text(json.dumps({"state": self.measurement_state if client.can_control else None}))
+
+    def update_spectrum_request(self):
+        """NDT only sends the spectrum while somebody looks at it."""
+        wanted = any(c.wants_spectrum for c in self.clients)
+        if wanted != self.spectrum_on and self.measurement_state:
+            self.spectrum_on = wanted
+            print("@spectrum " + ("on" if wanted else "off"), flush=True)
+
+    async def send_events(self, client, before):
+        where = f"WHERE event_id < {int(before)}" if before is not None else ""
+        rows = await query_db(self.db_path, f"""
+            SELECT event_id AS id, dateBegin AS start, liveTime AS seconds, avgCps AS cps, e1Energy AS e1,
+                   e2Energy AS e2, ClogThickness AS clog, ClogRatio AS ratio
+            FROM event {where} ORDER BY event_id DESC LIMIT {EVENT_PAGE_SIZE + 1}""")
+        client.send_text(json.dumps({
+            "events": rows[:EVENT_PAGE_SIZE], "more": len(rows) > EVENT_PAGE_SIZE, "before": before}))
+
+    async def send_event(self, client, event_id):
+        rows = await query_db(self.db_path, f"""
+            SELECT e.event_id AS id, e.dateBegin AS start, e.dateFinish AS finish, e.liveTime AS seconds,
+                   e.avgCps AS cps, e.e1Energy AS e1, e.e1Netcount AS net1, e.e2Energy AS e2, e.e2Netcount AS net2,
+                   e.PipeMaterial AS material, e.PipeDiameter AS diameter, e.PipeThickness AS thickness,
+                   e.ClogThickness AS clog, e.ClogRatio AS ratio,
+                   (SELECT spectrum FROM event_detail d WHERE d.event_id = e.event_id ORDER BY d.id DESC LIMIT 1) AS spectrum
+            FROM event e
+            WHERE e.event_id = {int(event_id)}""")
+        # The calibration saved with an event is not the one the detector really used: take the current one
+        client.send_text(json.dumps({"event": {**rows[0], "coef": self.calibration} if rows else None}))
+
+    async def handle_command(self, client, msg):
+        cmd = msg.get("cmd")
+        if cmd == "keyframe":
+            client.needs_keyframe = True
+        elif not client.can_control:
+            return
+        elif cmd in ("start", "stop"):
+            if self.measurement_state:
+                print(f"[CTRL] {cmd} from {client.peer}", flush=True)
+                print(f"@{cmd}", flush=True)  # Read by NDT
+        elif cmd == "spectrum":
+            client.wants_spectrum = bool(msg.get("on"))
+            self.update_spectrum_request()
+        elif cmd in ("events", "event"):
+            try:
+                if not self.db_path:
+                    raise RuntimeError("no database")
+                if cmd == "events":
+                    await self.send_events(client, msg.get("before"))
+                else:
+                    await self.send_event(client, msg["id"])
+            except (RuntimeError, OSError, ValueError, TypeError, KeyError) as e:
+                print(f"[DB] {e}", flush=True)
+                client.send_text(json.dumps({"dbError": "Can not read the saved results"}))
 
     def _compute_dirty_strips(self, curr: bytes, prev: bytes):
         """Find changed horizontal strips (bytes slices compare with memcmp, memoryview doesn't)."""
@@ -921,18 +1245,17 @@ class FramebufferStreamer:
                         if "ping" in msg:
                             client.send_text(json.dumps({"pong": msg["ping"]}))
                             await client.drain()
-                        elif msg.get("cmd") == "keyframe":
-                            client.needs_keyframe = True
-                        elif msg.get("cmd") in ("start", "stop"):
-                            if client.can_control and self.measurement_state:
-                                print(f"[CTRL] {msg['cmd']} from {client.peer}", flush=True)
-                                print(f"@{msg['cmd']}", flush=True)  # Read by NDT
+                        else:
+                            await self.handle_command(client, msg)
+                            await client.drain()
                     except Exception:
                         pass
         except (asyncio.IncompleteReadError, asyncio.TimeoutError, OSError):
             pass
         finally:
             self.clients.discard(client)
+            client.wants_spectrum = False
+            self.update_spectrum_request()
             await client.close()
             print(f"[WS-] {client.peer} disconnected (total={len(self.clients)})", flush=True)
 
@@ -1038,6 +1361,7 @@ async def main():
     parser.add_argument("--port", type=int, default=80, help="HTTP+WS port (default: 80)")
     parser.add_argument("--fps", type=float, default=12.0, help="Target max FPS (default: 12)")
     parser.add_argument("--zlib-level", type=int, default=1, help="Zlib compression level 1..9 (default: 1)")
+    parser.add_argument("--db", help="NDT.db, for the saved events")
     parser.add_argument("--exit-with-parent", action="store_true", help="Stop when the process that started this one ends")
     args = parser.parse_args()
     parent_pid = os.getppid()
@@ -1047,7 +1371,7 @@ async def main():
     except OSError:
         pass
 
-    streamer = FramebufferStreamer(args.fb, args.fps, args.zlib_level)
+    streamer = FramebufferStreamer(args.fb, args.fps, args.zlib_level, args.db)
     loop = asyncio.get_running_loop()
 
     for sig in (signal.SIGINT, signal.SIGTERM):
@@ -1060,7 +1384,7 @@ async def main():
     cap_task = asyncio.create_task(streamer.capture_loop())
     streamer.mdns = MdnsResponder(args.port)
     mdns_task = asyncio.create_task(streamer.mdns.run())
-    state_task = asyncio.create_task(streamer.read_measurement_state()) if args.exit_with_parent else None
+    state_task = asyncio.create_task(streamer.read_ndt()) if args.exit_with_parent else None
 
     print(
         f"[READY] FB={args.fb} ({streamer.info['w']}x{streamer.info['h']} {streamer.info['bpp']}bpp) "

@@ -41,6 +41,9 @@ public slots:
     void updateEvent();
 
 private:
+    QByteArray calibrationJson() const;
+    QByteArray liveSpectrumJson() const;
+
     Ui::HomePage *ui;
     std::shared_ptr<SpectrumAccumulator> m_accumulator;
 };

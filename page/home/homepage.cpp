@@ -8,6 +8,8 @@
 #include "component/databasemanager.h"
 #include "component/componentmanager.h"
 #include "component/ncmanager.h"
+#include "component/detectorcomponent.h"
+#include "model/DetectorProp.h"
 #include "model/DetectorInfo.h"
 #include "model/Background.h"
 #include "model/Calibration.h"
@@ -91,6 +93,13 @@ HomePage::HomePage(QWidget* parent) : BaseScreen(tag::HOME_TAG, parent), ui(new 
             case AccumulatorState::Completed: app->setMeasurementState("Completed"); break;
             }
         });
+        // Connected after the accumulator, so its result already contains this spectrum
+        if (auto ncManager = ComponentManager::instance().ncManager()) {
+            connect(ncManager.get(), &NcManager::spectrumReceived, app, [this, app]() {
+                app->setCalibration(calibrationJson());
+                if (app->isSpectrumWanted()) app->sendSpectrum(liveSpectrumJson());
+            });
+        }
     }
 
     stateChanged(getState());
@@ -116,6 +125,38 @@ AccumulatorState HomePage::getState()
 {
     if (m_accumulator) return m_accumulator->getCurrentState();
     return AccumulatorState::Idle;
+}
+
+QByteArray HomePage::calibrationJson() const
+{
+    auto calib = ComponentManager::instance().detectorComponent()->properties()->getCalibration();
+    if (!calib) return "null";
+    auto& coef = calib->coefficients();
+    auto  num  = [](double value) { return QByteArray::number(value, 'g', 12); };
+    return '[' + num(coef[0]) + ',' + num(coef[1]) + ',' + num(coef[2]) + ']';
+}
+
+// Same content as the Spectrum screen: the sum of the running measurement, else the last second
+QByteArray HomePage::liveSpectrumJson() const
+{
+    auto       prop      = ComponentManager::instance().detectorComponent()->properties();
+    const bool measuring = m_accumulator->getCurrentState() == AccumulatorState::Measuring;
+    auto&      result    = m_accumulator->getCurrentResult();
+    auto       spectrum  = measuring ? result.spectrum : prop->getCurrentSpectrum();
+    if (!spectrum) return "null";
+
+    QByteArray data;
+    for (size_t i = 0; i < spectrum->getSize(); i++) {
+        if (i) data += ',';
+        data += QByteArray::number(spectrum->at(i), 'g', 6);
+    }
+    const auto energy  = ComponentManager::instance().settingManager()->getIsotopeProfile()->threshold_energy;
+    auto       num     = [](double value) { return QByteArray::number(value, 'g', 12); };
+    return "{\"measuring\":" + QByteArray(measuring ? "true" : "false")
+           + ",\"seconds\":" + num(measuring ? result.startTime.secsTo(QDateTime::currentDateTime()) : 1) + ",\"target\":" + num(m_accumulator->getAcqTime())
+           + ",\"cps\":" + num(measuring ? result.cps : prop->getCps()) + ",\"total\":" + num(spectrum->getTotalCount())
+           + ",\"coef\":" + calibrationJson() + ",\"lines\":[" + num(energy.first)
+           + ',' + num(energy.second) + "],\"data\":[" + data + "]}";
 }
 
 void HomePage::setIntervalTime(int sec)
