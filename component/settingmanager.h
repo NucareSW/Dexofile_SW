@@ -3,6 +3,7 @@
 
 #include "component.h"
 #include "model/ndt_model.h"
+#include <QDate>
 
 class SubSettingItem; // Forward declaration
 namespace nucare {
@@ -61,6 +62,10 @@ public:
     static constexpr const char* KEY_MEASURE_INVERVAL = "measure_interval";
     static constexpr const char* KEY_CALIB_COUNT = "calibration_totalcount";
     static constexpr const char* KEY_NDT_SRC = "ndt_source";
+    static constexpr const char* KEY_SRC_REF_DATE = "source_ref_date";         // "yyyy-MM-dd"
+    static constexpr const char* KEY_SRC_REF_ACTIVITY = "source_ref_activity"; // in KEY_SRC_ACTIVITY_UNIT
+    static constexpr const char* KEY_SRC_ACTIVITY_UNIT = "source_activity_unit";
+    static constexpr const char* KEY_SRC_CUR_ACTIVITY = "source_cur_activity"; // Display only, calculated, never saved
     static constexpr const char* KEY_PIPE_MATERIAL = "pipe_material";
     static constexpr const char* KEY_PIPE_DENSITY = "pipe_density";
     static constexpr const char* KEY_PIPE_THICKNESS = "pipe_thickness";
@@ -80,6 +85,12 @@ public:
     int getCalibCount() const;
     IsoProfile::Isotope getIsotope() const;
     QString getNdtSource() const;
+    QDate getSourceRefDate() const;
+    double getSourceRefActivity() const;
+    QString getSourceActivityUnit() const;
+    // Source activity today, or a negative value if it can't be calculated
+    double getSourceCurrentActivity() const;
+    QString getSourceCurrentActivityText() const;
     QString getPipeMaterial() const;
     double getPipeDensity() const;
     double getPipeThickness() const;
@@ -112,6 +123,9 @@ private:
     ConfigEntry* m_measureInterval;
     ConfigEntry* m_calibCount;
     ConfigEntry* m_ndtSource;
+    ConfigEntry* m_srcRefDate;
+    ConfigEntry* m_srcRefActivity;
+    ConfigEntry* m_srcActivityUnit;
     ConfigEntry* m_pipeMaterial;
     ConfigEntry* m_pipeDensity;
     ConfigEntry* m_pipeThickness;

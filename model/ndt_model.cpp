@@ -1,4 +1,5 @@
 #include "ndt_model.h"
+#include "component/gamma_ndt.h"
 
 const QMetaEnum IsoProfile::s_enum_isotope = QMetaEnum::fromType<Isotope>();
 
@@ -13,11 +14,13 @@ IsoProfile::IsoProfile(const Isotope isotope) : isotope(isotope) {
         threshold_channel = {25, 46};
         threshold_energy = {80, 360};
         threshold_branching = {0.367, 0.71};
+        half_life_days = BA133_T_HALF_DAYS;
         break;
     case Eu152:
         threshold_channel = {125, 162};
         threshold_energy = {122, 344};
         threshold_branching = {0.284, 0.266};
+        half_life_days = 4937.0; // 13.517 years
         break;
     default:
         NC_THROW_ARG_ERROR(QString("Invalid isotope %1").arg(name(isotope)));

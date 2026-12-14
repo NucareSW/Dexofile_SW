@@ -3,6 +3,7 @@
 #include "component/databasemanager.h"  // For DatabaseManager
 #include "model/basesettingitem.h"
 #include "util/util.h" // For logD()
+#include "util/ndt_util.h"
 #include <QMap>   // For QMap
 
 using namespace std;
@@ -128,6 +129,26 @@ SubSettingItem* setting::buildSettingTree() {
             ->setName("Calibration"),
         (new SubSettingItem(ret))
             ->setSettings({
+                (new EditorSettingItem(EditorSettingItem::Date, ret))
+                    ->setName("Reference Date")
+                    ->setKey(SettingManager::KEY_SRC_REF_DATE)
+                    ->setShowValue(true),
+                (new EditorSettingItem(EditorSettingItem::Number, ret))
+                    ->setName("Reference Activity")
+                    ->setKey(SettingManager::KEY_SRC_REF_ACTIVITY)
+                    ->setShowValue(true),
+                (new ChoiceSettingItem({{"uCi", "uCi"}, {"mCi", "mCi"}, {"kBq", "kBq"}, {"MBq", "MBq"}}, ret))
+                    ->setName("Activity Unit")
+                    ->setKey(SettingManager::KEY_SRC_ACTIVITY_UNIT)
+                    ->setShowValue(true),
+                (new InfoSettingItem(ret))
+                    ->setName("Current Activity")
+                    ->setKey(SettingManager::KEY_SRC_CUR_ACTIVITY)
+                    ->setShowValue(true),
+            })
+            ->setName("Source Information"),
+        (new SubSettingItem(ret))
+            ->setSettings({
                 (new ChoiceSettingItem({{"Steel", "Steel"}, {"Aluminum", "Aluminum"}, {"Iron", "Iron"}}, ret))
                     ->setName("Material")
                     ->setKey(SettingManager::KEY_PIPE_MATERIAL)
@@ -179,6 +200,9 @@ SettingManager::SettingManager(QObject *parent)
       m_measureInterval(new ConfigEntry(KEY_MEASURE_INVERVAL, 7200, this)),
       m_calibCount(new ConfigEntry(KEY_CALIB_COUNT, 100000, this)),
       m_ndtSource(new ConfigEntry(KEY_NDT_SRC, IsoProfile::Eu152, this)),
+      m_srcRefDate(new ConfigEntry(KEY_SRC_REF_DATE, "-", this)),
+      m_srcRefActivity(new ConfigEntry(KEY_SRC_REF_ACTIVITY, 0.0, this)),
+      m_srcActivityUnit(new ConfigEntry(KEY_SRC_ACTIVITY_UNIT, "uCi", this)),
       m_pipeMaterial(new ConfigEntry(KEY_PIPE_MATERIAL, "Steel", this)),
       m_pipeDensity(new ConfigEntry(KEY_PIPE_DENSITY, 7.85, this)),
       m_pipeThickness(new ConfigEntry(KEY_PIPE_THICKNESS, 10.0, this)),
@@ -195,6 +219,9 @@ SettingManager::SettingManager(QObject *parent)
     connectAndRegister(m_measureInterval);
     connectAndRegister(m_calibCount);
     connectAndRegister(m_ndtSource);
+    connectAndRegister(m_srcRefDate);
+    connectAndRegister(m_srcRefActivity);
+    connectAndRegister(m_srcActivityUnit);
     connectAndRegister(m_pipeMaterial);
     connectAndRegister(m_pipeDensity);
     connectAndRegister(m_pipeThickness);
@@ -313,6 +340,42 @@ IsoProfile::Isotope SettingManager::getIsotope() const
 QString SettingManager::getNdtSource() const
 {
     return m_ndtSource->getValue().toString();
+}
+
+QDate SettingManager::getSourceRefDate() const
+{
+    return QDate::fromString(m_srcRefDate->getValue().toString(), Qt::ISODate);
+}
+
+double SettingManager::getSourceRefActivity() const
+{
+    return m_srcRefActivity->getValue().toDouble();
+}
+
+QString SettingManager::getSourceActivityUnit() const
+{
+    return m_srcActivityUnit->getValue().toString();
+}
+
+double SettingManager::getSourceCurrentActivity() const
+{
+    const QDate  refDate     = getSourceRefDate();
+    const double refActivity = getSourceRefActivity();
+    if (!refDate.isValid() || refActivity <= 0) return -1;
+
+    const qint64 days = refDate.daysTo(QDate::currentDate());
+    if (days < 0) return -1; // Wrong reference date or wrong device clock
+
+    return ndt::current_activity(refActivity, days, IsoProfile::fromIsotope(getIsotope())->half_life_days);
+}
+
+QString SettingManager::getSourceCurrentActivityText() const
+{
+    const double activity = getSourceCurrentActivity();
+    if (activity >= 0) {
+        return QString("%1 %2").arg(activity, 0, 'f', 3).arg(getSourceActivityUnit());
+    }
+    return getSourceRefDate() > QDate::currentDate() ? "Check date" : "Not set";
 }
 
 QString SettingManager::getPipeMaterial() const

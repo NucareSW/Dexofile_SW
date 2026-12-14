@@ -62,4 +62,4 @@ ChoiceSettingItem::ChoiceSettingItem(QMap<QString, QVariant>&& choices, QObject*
     mClickAction = "openChoice";
 }
 
-EditorSettingItem::EditorSettingItem(QObject* parent) : BaseSettingItem(parent) { mClickAction = "openEditor"; }
+EditorSettingItem::EditorSettingItem(Editor editor, QObject* parent) : BaseSettingItem(parent), mEditor(editor) { mClickAction = "openEditor"; }

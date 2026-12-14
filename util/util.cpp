@@ -2,6 +2,8 @@
 #include "nc_exception.h"
 
 #include <math.h>
+#include <QFile>
+#include <QFileInfo>
 
 double nucare::math::quadraticEquation(const double a, const double b, const double c)
 {
@@ -18,6 +20,18 @@ double nucare::math::linear(const double xStart, const double xEnd, const double
     auto yRange = yEnd - yStart;
 
     return yStart + yRange * (position - xStart) / xRange;
+}
+
+void nucare::rotateLogFile(const QString& path, qint64 maxSize)
+{
+    if (QFileInfo(path).size() < maxSize) return;
+
+    const QString oldPath = path + ".1";
+    QFile::remove(oldPath);
+    if (!QFile::rename(path, oldPath)) {
+        // Never let the file grow without limit
+        QFile::resize(path, 0);
+    }
 }
 
 QString nucare::toExponentUnicode(const char &c)

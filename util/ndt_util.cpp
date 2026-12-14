@@ -164,3 +164,7 @@ double ndt::estimate_tc_from_Est_E2(double A, double B, const std::vector<double
 
     return tc_est; // Return the final estimated value
 }
+
+double ndt::current_activity(double refActivity, double days, double halfLifeDays) {
+    return refActivity * std::exp(-std::log(2.0) * days / halfLifeDays);
+}

@@ -38,6 +38,12 @@ double estimate_tc_from_Est_E2(double A, double B, const std::vector<double>& pa
                                double mu_pe1, double mu_pe2,
                                double tp, double tc_est_initial);
 
+/**
+ * @brief Radioactive decay: A = A0 * exp(-ln2 * days / halfLifeDays).
+ * The result has the same unit as refActivity.
+ */
+double current_activity(double refActivity, double days, double halfLifeDays);
+
 }
 
 #endif // NDT_UTIL_H

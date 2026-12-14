@@ -103,8 +103,14 @@ class EditorSettingItem : public BaseSettingItem
 {
     Q_OBJECT
    public:
-    EditorSettingItem(QObject* parent = nullptr);
+    enum Editor { Date, Number };
+
+    EditorSettingItem(Editor editor, QObject* parent = nullptr);
     SettingItemType getType() const override { return SettingItemType::EditorSettingItem; }
+    Editor getEditor() const { return mEditor; }
+
+   private:
+    Editor mEditor;
 };
 
 class InfoSettingItem : public BaseSettingItem

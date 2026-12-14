@@ -214,6 +214,12 @@ inline double determine(const nucare::math::Matrix& m) {
 
 }
 
+/**
+ * If the file has reached maxSize, rename it to "<path>.1" (replacing the previous one),
+ * so the next write starts a new file. Doesn't log: it is used by the log handler.
+ */
+void rotateLogFile(const QString& path, qint64 maxSize);
+
 } // namespace nucare
 
 namespace datetime {

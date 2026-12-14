@@ -5,6 +5,12 @@
 #include <QStyleFactory>  // For QStyleFactory
 #include <QFile>
 #include <QTextStream>
+#include <QMutex>
+#include <QProcess>
+#include <QStandardPaths>
+#include <QTimer>
+#include "config.h"
+#include "util/util.h"
 #include <iostream>
 
 namespace nucare {
@@ -15,7 +21,12 @@ void customLogHandler(QtMsgType type, const QMessageLogContext &context, const Q
     cerrStream << msg << Qt::endl;
 
     // Log to file
-    QFile logFile("/root/ndt.log");
+    static QMutex mutex; // Called from several threads
+    QMutexLocker  locker(&mutex);
+
+    const QString logPath = "/root/ndt.log";
+    rotateLogFile(logPath, MAX_APP_LOG_SIZE);
+    QFile logFile(logPath);
     if (logFile.open(QIODevice::WriteOnly | QIODevice::Append)) {
         QTextStream logStream(&logFile);
         logStream << msg << Qt::endl;
@@ -63,6 +74,33 @@ void Application::initialize()
 
     ComponentManager::instance().initializeNavigationComponent();
     ComponentManager::instance().platformController()->executeShellCommandAsync("/etc/init.d/S01splash stop");
+
+    startScreenStream();
+}
+
+void Application::startScreenStream()
+{
+    const QString script = QStandardPaths::locate(QStandardPaths::AppDataLocation, "fb_stream_poc.py");
+    if (script.isEmpty()) {
+        logW() << "fb_stream_poc.py is not installed, live screen is off";
+        return;
+    }
+
+    auto process = new QProcess(this);
+    process->setProcessChannelMode(QProcess::MergedChannels);
+    connect(process, &QProcess::readyRead, process, [process]() {
+        logI() << "[ScreenStream]" << QString::fromUtf8(process->readAll()).trimmed();
+    });
+
+    // --exit-with-parent: the script also ends if the app is killed or crashes
+    auto start = [process, script]() { process->start("python3", {script, "--exit-with-parent"}); };
+    connect(process, &QProcess::stateChanged, process, [process, start](QProcess::ProcessState state) {
+        if (state == QProcess::NotRunning) {
+            logW() << "[ScreenStream] stopped, restart in 10 seconds";
+            QTimer::singleShot(10000, process, start);
+        }
+    });
+    start();
 }
 
 } // namespace nucare

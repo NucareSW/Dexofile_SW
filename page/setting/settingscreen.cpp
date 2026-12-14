@@ -7,6 +7,7 @@
 #include "model/settingmodel.h"
 #include "widget/settingitemdelegate.h"
 #include "widget/ChoicesDialog.h"
+#include "widget/ValueEditDialog.h"
 #include "model/basesettingitem.h"
 #include <QVBoxLayout>
 #include <QList>
@@ -83,7 +84,15 @@ void SettingScreen::setupListItems() {
                     QMetaObject::invokeMethod(this, action, Q_ARG(BaseSettingItem*, setting));
                 });
             }
-            if (setting->getShowValue()) {
+            if (setting->getKey() == setting::SettingManager::KEY_SRC_CUR_ACTIVITY) {
+                // Calculated value: refresh it when any of its inputs changes
+                for (auto key : {setting::SettingManager::KEY_SRC_REF_DATE, setting::SettingManager::KEY_SRC_REF_ACTIVITY,
+                                 setting::SettingManager::KEY_SRC_ACTIVITY_UNIT, setting::SettingManager::KEY_NDT_SRC}) {
+                    settingMgr->subscribeKey(key, this, [setting](setting::SettingManager* mgr, auto) {
+                        setting->setValue(mgr->getSourceCurrentActivityText());
+                    });
+                }
+            } else if (setting->getShowValue()) {
                 settingMgr->subscribeKey(setting->getKey(), this, [this, setting, index](setting::SettingManager* mgr, auto key) {
                     auto entry = mgr->getEntry(key);
                     setting->setValue(entry->getValue());
@@ -161,6 +170,21 @@ void SettingScreen::openChoice(BaseSettingItem* item) {
             }
         });
     }
+}
+
+void SettingScreen::openEditor(BaseSettingItem* item) {
+    auto editor = qobject_cast<EditorSettingItem*>(item);
+    auto config = ComponentManager::instance().settingManager()->getEntry(item->getKey());
+    if (!editor || !config) return;
+
+    auto dlg = new ValueEditDialog(editor->getEditor(), config->getValue(), this);
+    dlg->setTitle(item->getName());
+    connect(dlg, &QDialog::accepted, this, [this, dlg, item]() {
+        auto key   = item->getKey();
+        auto value = dlg->value();
+        saveSetting(key, value);
+    });
+    getNavigation()->enter(new navigation::NavigationEntry(navigation::DIALOG, dlg, nullptr, this));
 }
 
 void SettingScreen::openBackground(BaseSettingItem *)
