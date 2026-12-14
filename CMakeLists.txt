@@ -76,6 +76,8 @@ set(PROJECT_SOURCES
         widget/ChoicesDialog.ui
         widget/ValueEditDialog.h
         widget/ValueEditDialog.cpp
+        widget/PasswordDialog.h
+        widget/PasswordDialog.cpp
         widget/settingitemdelegate.h
         widget/settingitemdelegate.cpp
         widget/SpectrumView.h
@@ -153,6 +155,8 @@ set(PROJECT_SOURCES
         page/event_detail/EventDetailScreen.cpp
         page/event_detail/EventDetailScreen.ui
         page/event_detail/EventDetailArgs.h
+        page/wifi/WifiScreen.h
+        page/wifi/WifiScreen.cpp
         page/swinfo/SwVersion.ui
         page/swinfo/SwVersionDialog.h
         page/swinfo/SwVersionDialog.cpp

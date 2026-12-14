@@ -46,6 +46,7 @@ private slots:
  void openBackground(BaseSettingItem* item);
  void openCalibCo60(BaseSettingItem* item);
  void openCalibEstCs137(std::shared_ptr<BaseSettingItem> item);
+ void handleWifiSetting(BaseSettingItem* item);
  void openSwVersion(BaseSettingItem* item);
 };
 

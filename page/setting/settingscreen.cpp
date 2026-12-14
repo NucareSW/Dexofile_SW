@@ -202,6 +202,11 @@ void SettingScreen::openCalibEstCs137(std::shared_ptr<BaseSettingItem> item)
     navigation::toCalibration(this, Calibration::SPRD_CS_137);
 }
 
+void SettingScreen::handleWifiSetting(BaseSettingItem *)
+{
+    navigation::toWifi(this);
+}
+
 void SettingScreen::openSwVersion(BaseSettingItem *item)
 {
     navigation::toSwVersion(this);
