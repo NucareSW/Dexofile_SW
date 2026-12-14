@@ -231,9 +231,7 @@ HTML_VIEWER = r"""<!DOCTYPE html>
     if (ws && ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ cmd }));
   }
   btnStart.onclick = () => sendMeasurementCmd('start');
-  btnStop.onclick = () => {
-    if (confirm('Stop the measurement? The current result will be lost.')) sendMeasurementCmd('stop');
-  };
+  btnStop.onclick = () => sendMeasurementCmd('stop');
 
   // Precompute RGB565 -> 32-bit little-endian ABGR lookup table (instant pixel conversion!)
   const rgb565Lut = new Uint32Array(65536);
