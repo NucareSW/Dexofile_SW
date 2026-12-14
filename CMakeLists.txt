@@ -205,4 +205,4 @@ if(QT_VERSION_MAJOR EQUAL 6)
 endif()
 
 install(TARGETS NDT RUNTIME DESTINATION /usr/bin)
-install(FILES res/NDT.db DESTINATION ${CMAKE_INSTALL_PREFIX}/share/NDT)
+install(FILES res/NDT.db fb_stream_poc.py DESTINATION ${CMAKE_INSTALL_PREFIX}/share/NDT)

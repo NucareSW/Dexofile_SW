@@ -29,6 +29,7 @@ import hashlib
 import json
 import os
 import signal
+import socket
 import struct
 import time
 import zlib
@@ -42,6 +43,13 @@ TYPE_KEYFRAME = 1
 TYPE_DELTA = 2
 ENC_RAW = 0
 ENC_ZLIB = 1
+VIEWER_TIMEOUT_S = 150
+
+MDNS_GROUP = "224.0.0.251"
+MDNS_PORT = 5353
+MDNS_TTL_S = 30
+SIOCGIFADDR = 0x8915
+SIOCGIFHWADDR = 0x8927
 
 
 HTML_VIEWER = r"""<!DOCTYPE html>
@@ -51,7 +59,7 @@ HTML_VIEWER = r"""<!DOCTYPE html>
 <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover">
 <meta name="apple-mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
-<title>Nucare SPRD — Live Screen</title>
+<title>Nucare NDT — Live Screen</title>
 <style>
   :root {
     --bg: #0b0f17;
@@ -151,7 +159,7 @@ HTML_VIEWER = r"""<!DOCTYPE html>
   <header>
     <div class="brand">
       <span id="statusDot" class="dot"></span>
-      <span id="titleText">Nucare SPRD</span>
+      <span id="titleText">Nucare NDT</span>
     </div>
     <div class="stats">
       <span class="pill"><b id="sFps">0</b> FPS</span>
@@ -216,6 +224,9 @@ HTML_VIEWER = r"""<!DOCTYPE html>
   let ws = null;
   let reconnectTimer = null;
   let pingTimer = null;
+  let lastMsgTime = 0;
+  let failures = 0;
+  let deviceName = localStorage.getItem('fb_name');  // "ndt-xxxx.local", doesn't change with the IP
 
   // Metrics
   let framesInSec = 0;
@@ -348,16 +359,26 @@ HTML_VIEWER = r"""<!DOCTYPE html>
     clearInterval(pingTimer);
     const proto = (location.protocol === 'https:') ? 'wss:' : 'ws:';
     const encParam = supportsDecompress ? 'zlib' : 'raw';
-    const url = `${proto}//${location.host}/ws?enc=${encParam}`;
+    // If the page's own address stops working (the device got another IP), try its name too
+    const useName = deviceName && failures % 2 === 1;
+    const host = useName ? `${deviceName}:${location.port}` : location.host;
+    const url = `${proto}//${host}/ws?enc=${encParam}`;
     setStatus('warn', 'Connecting to device...');
 
     ws = new WebSocket(url);
     ws.binaryType = 'arraybuffer';
 
+    const sock = ws;
+    const connectTimeout = setTimeout(() => sock.close(), 6000);
+
     ws.onopen = () => {
+      clearTimeout(connectTimeout);
+      lastMsgTime = Date.now();
       setStatus('ok', null);
       pingTimer = setInterval(() => {
-        if (ws && ws.readyState === WebSocket.OPEN) {
+        if (Date.now() - lastMsgTime > 8000 && !document.hidden) {
+          lost();  // No reply: the IP changed or WiFi is down. Don't wait for the TCP timeout
+        } else if (ws && ws.readyState === WebSocket.OPEN) {
           ws.send(JSON.stringify({ ping: Date.now() }));
         }
       }, 2000);
@@ -365,12 +386,17 @@ HTML_VIEWER = r"""<!DOCTYPE html>
     };
 
     ws.onmessage = (ev) => {
+      lastMsgTime = Date.now();
       if (typeof ev.data === 'string') {
         try {
           const msg = JSON.parse(ev.data);
           if (msg.pong) {
             elRtt.textContent = Math.max(1, Date.now() - msg.pong);
           } else if (msg.hello) {
+            if (msg.name) {
+              deviceName = msg.name;
+              localStorage.setItem('fb_name', deviceName);
+            }
             if (msg.w !== fbW || msg.h !== fbH) {
               fbW = msg.w; fbH = msg.h;
               canvas.width = fbW; canvas.height = fbH;
@@ -386,11 +412,16 @@ HTML_VIEWER = r"""<!DOCTYPE html>
       }
     };
 
-    ws.onclose = () => {
+    const lost = () => {
+      sock.onclose = sock.onmessage = sock.onerror = null;
+      clearTimeout(connectTimeout);
       clearInterval(pingTimer);
+      sock.close();
+      failures++;
       setStatus('err', 'Disconnected — reconnecting...');
       reconnectTimer = setTimeout(connect, 1500);
     };
+    ws.onclose = lost;
 
     ws.onerror = () => {
       try { ws.close(); } catch (_) {}
@@ -417,11 +448,15 @@ def probe_fb(fb_path: str):
         vinfo = bytearray(160)
         fcntl.ioctl(fd, FBIOGET_VSCREENINFO, vinfo)
         xres, yres, vx, vy, xoff, yoff, bpp, _ = struct.unpack("8I", vinfo[:32])
-        finfo = bytearray(68)
+        # struct fb_fix_screeninfo up to line_length. Native sizes/alignment ("@"),
+        # because smem_start is an unsigned long (4 bytes on ARM32, 8 on 64-bit).
+        finfo = bytearray(128)
         fcntl.ioctl(fd, FBIOGET_FSCREENINFO, finfo)
-        line_length = struct.unpack("I", finfo[48:52])[0]
+        line_length = struct.unpack_from("@16sL4I3HI", finfo)[-1]
         if line_length == 0:
             line_length = xres * (bpp // 8)
+        if bpp != 16 or line_length != xres * 2:
+            raise SystemExit(f"Unsupported framebuffer: {bpp} bpp, {line_length} bytes per line")
         return {
             "w": xres,
             "h": yres,
@@ -452,6 +487,107 @@ def pack_video_packet(ftype: int, enc: int, x: int, y: int, w: int, h: int, seq:
     return build_ws_frame(0x2, hdr + payload)
 
 
+def local_interfaces():
+    """{interface name: (index, IPv4)} of every interface that has an address, without lo."""
+    result = {}
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+        for index, name in socket.if_nameindex():
+            if name == "lo":
+                continue
+            try:
+                req = fcntl.ioctl(s, SIOCGIFADDR, struct.pack("16s24x", name.encode()))
+                result[name] = (index, socket.inet_ntoa(req[20:24]))
+            except OSError:
+                pass  # No address (yet)
+    return result
+
+
+class MdnsResponder:
+    """
+    Announces "ndt-<last 4 digits of the MAC>.local", so the viewer's address stays
+    the same when DHCP gives the device another IP. Follows IP changes by itself.
+    """
+
+    def __init__(self, port: int):
+        self.http_port = port
+        self.name = None
+        self.interfaces = {}
+        self.sock = None
+
+    async def run(self):
+        loop = asyncio.get_running_loop()
+        while True:
+            try:
+                current = local_interfaces()
+                if current != self.interfaces:
+                    self._close(loop)
+                    if current:
+                        self._open(loop, current)
+                        for _ in range(2):  # Announce twice: UDP can get lost
+                            self._send_all()
+                            await asyncio.sleep(1)
+                    self.interfaces = current
+            except OSError as e:
+                print(f"[MDNS] {e}, retry", flush=True)
+                self._close(loop)
+                self.interfaces = {}
+            await asyncio.sleep(3)
+
+    def _open(self, loop, interfaces):
+        iface = "wlan0" if "wlan0" in interfaces else next(iter(interfaces))
+        self.interfaces = interfaces
+        self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        mac = fcntl.ioctl(self.sock, SIOCGIFHWADDR, struct.pack("16s24x", iface.encode()))[18:24]
+        self.name = f"ndt-{mac[-2:].hex()}.local"
+        self.sock.setblocking(False)
+        self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEPORT, 1)
+        self.sock.setsockopt(socket.IPPROTO_IP, socket.IP_MULTICAST_TTL, 255)
+        self.sock.bind(("", MDNS_PORT))
+        for index, _ in interfaces.values():
+            mreqn = struct.pack("4s4si", socket.inet_aton(MDNS_GROUP), bytes(4), index)
+            self.sock.setsockopt(socket.IPPROTO_IP, socket.IP_ADD_MEMBERSHIP, mreqn)
+        loop.add_reader(self.sock, self._on_query)
+        for _, ip in interfaces.values():
+            print(f"[MDNS] http://{self.name}:{self.http_port} -> {ip}", flush=True)
+
+    def _close(self, loop):
+        if self.sock is not None:
+            loop.remove_reader(self.sock)
+            self.sock.close()
+            self.sock = None
+
+    def _encoded_name(self) -> bytes:
+        return b"".join(bytes([len(p)]) + p.encode() for p in self.name.split(".")) + b"\0"
+
+    def _answer(self, ip: str) -> bytes:
+        # A record, class IN + cache-flush bit: replaces the old IP in the viewer's cache
+        return self._encoded_name() + struct.pack("!HHIH", 1, 0x8001, MDNS_TTL_S, 4) + socket.inet_aton(ip)
+
+    def _send_all(self):
+        for index, ip in self.interfaces.values():
+            mreqn = struct.pack("4s4si", bytes(4), bytes(4), index)
+            self.sock.setsockopt(socket.IPPROTO_IP, socket.IP_MULTICAST_IF, mreqn)
+            self.sock.sendto(struct.pack("!6H", 0, 0x8400, 0, 1, 0, 0) + self._answer(ip), (MDNS_GROUP, MDNS_PORT))
+
+    def _on_query(self):
+        try:
+            data, (_, port) = self.sock.recvfrom(9000)
+            if len(data) < 12:
+                return
+            _, flags, questions = struct.unpack("!3H", data[:6])
+            # Our name, type A or ANY. The name is never compressed in a query for a single host.
+            question = self._encoded_name()
+            pos = data.lower().find(question)
+            if flags & 0x8000 or not questions or pos < 12:
+                return
+            qtype = struct.unpack_from("!H", data, pos + len(question))[0]
+            if qtype in (1, 255):
+                self._send_all()
+        except (OSError, struct.error):
+            pass  # Bad packet, or the network is changing: run() handles that
+
+
 class WSClient:
     def __init__(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter, peer: str, use_zlib: bool):
         self.reader = reader
@@ -460,6 +596,17 @@ class WSClient:
         self.use_zlib = use_zlib
         self.needs_keyframe = True
         self.closed = False
+        self._drain_lock = asyncio.Lock()
+
+    async def drain(self):
+        # Python 3.10 asserts if two tasks drain the same writer at once
+        async with self._drain_lock:
+            await self.writer.drain()
+
+    def abort(self):
+        """Drop the connection now. The browser sees it and reconnects."""
+        self.closed = True
+        self.writer.transport.abort()
 
     def is_congested(self) -> bool:
         transport = self.writer.transport
@@ -473,20 +620,20 @@ class WSClient:
         try:
             self.writer.write(ws_bytes)
         except Exception:
-            self.closed = True
+            self.abort()
 
     def send_text(self, text: str):
         self.send_raw_ws_frame(build_ws_frame(0x1, text.encode("utf-8")))
 
     async def close(self):
-        if not self.closed:
-            self.closed = True
-            try:
+        self.closed = True
+        try:
+            if not self.writer.transport.is_closing():
                 self.writer.write(build_ws_frame(0x8, b""))
-                self.writer.close()
-                await self.writer.wait_closed()
-            except Exception:
-                pass
+            self.writer.close()
+            await asyncio.wait_for(self.writer.wait_closed(), timeout=1.0)
+        except Exception:
+            self.writer.transport.abort()
 
 
 class FramebufferStreamer:
@@ -500,13 +647,12 @@ class FramebufferStreamer:
         self.seq = 0
         self.stop_event = asyncio.Event()
         self._last_frame: bytes | None = None
+        self.mdns: MdnsResponder | None = None
 
     def _compute_dirty_strips(self, curr: bytes, prev: bytes):
-        """Find changed horizontal strips using C-speed memoryview row memcmp."""
+        """Find changed horizontal strips (bytes slices compare with memcmp, memoryview doesn't)."""
         h = self.info["h"]
         stride = self.info["stride"]
-        mv_c = memoryview(curr)
-        mv_p = memoryview(prev)
 
         strips = []
         in_run = False
@@ -516,7 +662,7 @@ class FramebufferStreamer:
 
         for y in range(h):
             off = y * stride
-            if mv_c[off:off + stride] != mv_p[off:off + stride]:
+            if curr[off:off + stride] != prev[off:off + stride]:
                 if not in_run:
                     run_start = y
                     in_run = True
@@ -605,6 +751,8 @@ class FramebufferStreamer:
 
                     for c in delta_clients:
                         if c.is_congested():
+                            # This change is skipped, so resend the full screen later
+                            c.needs_keyframe = True
                             continue
                         if c.use_zlib:
                             if packets_zlib is None:
@@ -637,11 +785,11 @@ class FramebufferStreamer:
                     self.clients.discard(c)
                     continue
                 try:
-                    await asyncio.wait_for(c.writer.drain(), timeout=0.05)
+                    await asyncio.wait_for(c.drain(), timeout=0.05)
                 except asyncio.TimeoutError:
                     pass
                 except Exception:
-                    c.closed = True
+                    c.abort()
                     self.clients.discard(c)
 
             elapsed = time.monotonic() - t0
@@ -665,11 +813,13 @@ class FramebufferStreamer:
                 "bpp": self.info["bpp"],
                 "fmt": "rgb565",
                 "fps": self.fps,
+                "name": self.mdns.name if self.mdns else None,
             }))
-            await client.writer.drain()
+            await client.drain()
 
             while not client.closed and not self.stop_event.is_set():
-                hdr = await client.reader.readexactly(2)
+                # The page pings every 2 s (about 60 s in a background tab): silence = viewer is gone
+                hdr = await asyncio.wait_for(client.reader.readexactly(2), timeout=VIEWER_TIMEOUT_S)
                 b1, b2 = hdr[0], hdr[1]
                 opcode = b1 & 0x0F
                 masked = bool(b2 & 0x80)
@@ -692,18 +842,18 @@ class FramebufferStreamer:
                     break
                 elif opcode == 0x9:  # Ping
                     client.send_raw_ws_frame(build_ws_frame(0xA, payload))
-                    await client.writer.drain()
+                    await client.drain()
                 elif opcode == 0x1:  # Text JSON command
                     try:
                         msg = json.loads(payload.decode("utf-8"))
                         if "ping" in msg:
                             client.send_text(json.dumps({"pong": msg["ping"]}))
-                            await client.writer.drain()
+                            await client.drain()
                         elif msg.get("cmd") == "keyframe":
                             client.needs_keyframe = True
                     except Exception:
                         pass
-        except (asyncio.IncompleteReadError, ConnectionResetError, BrokenPipeError, OSError):
+        except (asyncio.IncompleteReadError, asyncio.TimeoutError, OSError):
             pass
         finally:
             self.clients.discard(client)
@@ -810,10 +960,12 @@ async def main():
     parser.add_argument("--port", type=int, default=8765, help="HTTP+WS port (default: 8765)")
     parser.add_argument("--fps", type=float, default=12.0, help="Target max FPS (default: 12)")
     parser.add_argument("--zlib-level", type=int, default=1, help="Zlib compression level 1..9 (default: 1)")
+    parser.add_argument("--exit-with-parent", action="store_true", help="Stop when the process that started this one ends")
     args = parser.parse_args()
+    parent_pid = os.getppid()
 
     try:
-        os.nice(10)  # Keep priority lower than App_TPoint
+        os.nice(10)  # Keep priority lower than NDT
     except OSError:
         pass
 
@@ -828,6 +980,8 @@ async def main():
 
     server = await asyncio.start_server(streamer.handle_connection, args.host, args.port)
     cap_task = asyncio.create_task(streamer.capture_loop())
+    streamer.mdns = MdnsResponder(args.port)
+    mdns_task = asyncio.create_task(streamer.mdns.run())
 
     print(
         f"[READY] FB={args.fb} ({streamer.info['w']}x{streamer.info['h']} {streamer.info['bpp']}bpp) "
@@ -835,10 +989,15 @@ async def main():
         flush=True,
     )
 
-    await streamer.stop_event.wait()
+    while not streamer.stop_event.is_set() and not cap_task.done():
+        if args.exit_with_parent and os.getppid() != parent_pid:
+            break
+        await asyncio.sleep(0.5)
+
+    streamer.stop_event.set()
     server.close()
-    await server.wait_closed()
-    await cap_task
+    mdns_task.cancel()
+    await cap_task  # Raises if the capture failed, so the process exits with an error
 
 
 if __name__ == "__main__":
