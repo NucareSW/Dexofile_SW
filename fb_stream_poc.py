@@ -48,6 +48,7 @@ VIEWER_TIMEOUT_S = 150
 MDNS_GROUP = "224.0.0.251"
 MDNS_PORT = 5353
 MDNS_TTL_S = 30
+MDNS_SHORT_NAME = "dexofile.local"
 SIOCGIFADDR = 0x8915
 SIOCGIFHWADDR = 0x8927
 
@@ -59,7 +60,7 @@ HTML_VIEWER = r"""<!DOCTYPE html>
 <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover">
 <meta name="apple-mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
-<title>Nucare NDT — Live Screen</title>
+<title>Dexofile — Live Screen</title>
 <style>
   :root {
     --bg: #0b0f17;
@@ -159,7 +160,7 @@ HTML_VIEWER = r"""<!DOCTYPE html>
   <header>
     <div class="brand">
       <span id="statusDot" class="dot"></span>
-      <span id="titleText">Nucare NDT</span>
+      <span id="titleText">Dexofile</span>
     </div>
     <div class="stats">
       <span class="pill"><b id="sFps">0</b> FPS</span>
@@ -226,7 +227,7 @@ HTML_VIEWER = r"""<!DOCTYPE html>
   let pingTimer = null;
   let lastMsgTime = 0;
   let failures = 0;
-  let deviceName = localStorage.getItem('fb_name');  // "ndt-xxxx.local", doesn't change with the IP
+  let deviceName = localStorage.getItem('fb_name');  // "dexofile-xxxx.local", doesn't change with the IP
 
   // Metrics
   let framesInSec = 0;
@@ -361,7 +362,7 @@ HTML_VIEWER = r"""<!DOCTYPE html>
     const encParam = supportsDecompress ? 'zlib' : 'raw';
     // If the page's own address stops working (the device got another IP), try its name too
     const useName = deviceName && failures % 2 === 1;
-    const host = useName ? `${deviceName}:${location.port}` : location.host;
+    const host = useName ? deviceName + (location.port ? ':' + location.port : '') : location.host;
     const url = `${proto}//${host}/ws?enc=${encParam}`;
     setStatus('warn', 'Connecting to device...');
 
@@ -396,6 +397,8 @@ HTML_VIEWER = r"""<!DOCTYPE html>
             if (msg.name) {
               deviceName = msg.name;
               localStorage.setItem('fb_name', deviceName);
+              // Shows which device this is, e.g. "DEXOFILE-37B4"
+              document.getElementById('titleText').textContent = deviceName.replace('.local', '').toUpperCase();
             }
             if (msg.w !== fbW || msg.h !== fbH) {
               fbW = msg.w; fbH = msg.h;
@@ -504,8 +507,9 @@ def local_interfaces():
 
 class MdnsResponder:
     """
-    Announces "ndt-<last 4 digits of the MAC>.local", so the viewer's address stays
-    the same when DHCP gives the device another IP. Follows IP changes by itself.
+    Announces the device as "dexofile.local" and "dexofile-<last 4 digits of the MAC>.local", so the
+    viewer's address stays the same when DHCP gives the device another IP. Follows IP changes
+    by itself. With several devices on one network, only the second name is unique.
     """
 
     def __init__(self, port: int):
@@ -538,7 +542,7 @@ class MdnsResponder:
         self.interfaces = interfaces
         self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         mac = fcntl.ioctl(self.sock, SIOCGIFHWADDR, struct.pack("16s24x", iface.encode()))[18:24]
-        self.name = f"ndt-{mac[-2:].hex()}.local"
+        self.name = f"dexofile-{mac[-2:].hex()}.local"
         self.sock.setblocking(False)
         self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEPORT, 1)
@@ -549,7 +553,8 @@ class MdnsResponder:
             self.sock.setsockopt(socket.IPPROTO_IP, socket.IP_ADD_MEMBERSHIP, mreqn)
         loop.add_reader(self.sock, self._on_query)
         for _, ip in interfaces.values():
-            print(f"[MDNS] http://{self.name}:{self.http_port} -> {ip}", flush=True)
+            port = "" if self.http_port == 80 else f":{self.http_port}"
+            print(f"[MDNS] http://{MDNS_SHORT_NAME}{port} or http://{self.name}{port} -> {ip}", flush=True)
 
     def _close(self, loop):
         if self.sock is not None:
@@ -557,18 +562,20 @@ class MdnsResponder:
             self.sock.close()
             self.sock = None
 
-    def _encoded_name(self) -> bytes:
-        return b"".join(bytes([len(p)]) + p.encode() for p in self.name.split(".")) + b"\0"
+    def _encoded_names(self):
+        return [b"".join(bytes([len(p)]) + p.encode() for p in name.split(".")) + b"\0"
+                for name in (MDNS_SHORT_NAME, self.name)]
 
     def _answer(self, ip: str) -> bytes:
-        # A record, class IN + cache-flush bit: replaces the old IP in the viewer's cache
-        return self._encoded_name() + struct.pack("!HHIH", 1, 0x8001, MDNS_TTL_S, 4) + socket.inet_aton(ip)
+        # A records, class IN + cache-flush bit: replaces the old IP in the viewer's cache
+        record = struct.pack("!HHIH", 1, 0x8001, MDNS_TTL_S, 4) + socket.inet_aton(ip)
+        return b"".join(name + record for name in self._encoded_names())
 
     def _send_all(self):
         for index, ip in self.interfaces.values():
             mreqn = struct.pack("4s4si", bytes(4), bytes(4), index)
             self.sock.setsockopt(socket.IPPROTO_IP, socket.IP_MULTICAST_IF, mreqn)
-            self.sock.sendto(struct.pack("!6H", 0, 0x8400, 0, 1, 0, 0) + self._answer(ip), (MDNS_GROUP, MDNS_PORT))
+            self.sock.sendto(struct.pack("!6H", 0, 0x8400, 0, 2, 0, 0) + self._answer(ip), (MDNS_GROUP, MDNS_PORT))
 
     def _on_query(self):
         try:
@@ -576,14 +583,14 @@ class MdnsResponder:
             if len(data) < 12:
                 return
             _, flags, questions = struct.unpack("!3H", data[:6])
-            # Our name, type A or ANY. The name is never compressed in a query for a single host.
-            question = self._encoded_name()
-            pos = data.lower().find(question)
-            if flags & 0x8000 or not questions or pos < 12:
+            if flags & 0x8000 or not questions:
                 return
-            qtype = struct.unpack_from("!H", data, pos + len(question))[0]
-            if qtype in (1, 255):
-                self._send_all()
+            # One of our names, type A or ANY. The name is never compressed in a query for a single host.
+            for question in self._encoded_names():
+                pos = data.lower().find(question)
+                if pos >= 12 and struct.unpack_from("!H", data, pos + len(question))[0] in (1, 255):
+                    self._send_all()
+                    return
         except (OSError, struct.error):
             pass  # Bad packet, or the network is changing: run() handles that
 
@@ -957,7 +964,7 @@ async def main():
     parser = argparse.ArgumentParser(description="SAM9X60 Framebuffer Delta-Zlib WebSocket PoC")
     parser.add_argument("--fb", default="/dev/fb0", help="Framebuffer path (default: /dev/fb0)")
     parser.add_argument("--host", default="0.0.0.0", help="Bind address (default: 0.0.0.0)")
-    parser.add_argument("--port", type=int, default=8765, help="HTTP+WS port (default: 8765)")
+    parser.add_argument("--port", type=int, default=80, help="HTTP+WS port (default: 80)")
     parser.add_argument("--fps", type=float, default=12.0, help="Target max FPS (default: 12)")
     parser.add_argument("--zlib-level", type=int, default=1, help="Zlib compression level 1..9 (default: 1)")
     parser.add_argument("--exit-with-parent", action="store_true", help="Stop when the process that started this one ends")

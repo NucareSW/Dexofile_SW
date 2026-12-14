@@ -16,7 +16,7 @@ public:
     void initialize();
 
 private:
-    // Run fb_stream_poc.py (live screen on http://<device>:8765) as long as the app runs
+    // Run fb_stream_poc.py (live screen on http://dexofile.local) as long as the app runs
     void startScreenStream();
 
     // No longer need m_instance here, QApplication handles its own singleton nature.
