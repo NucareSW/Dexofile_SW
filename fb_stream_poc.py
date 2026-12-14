@@ -179,7 +179,7 @@ HTML_VIEWER = r"""<!DOCTYPE html>
 
   <footer>
     <button id="btnRotate">Rotate 90°</button>
-    <button id="btnScale" class="active">Crisp Pixel</button>
+    <button id="btnScale">Smooth</button>
     <button id="btnRefresh">Refresh</button>
     <button id="btnPause">Pause</button>
     <button id="btnFull">Fullscreen</button>
@@ -220,7 +220,7 @@ HTML_VIEWER = r"""<!DOCTYPE html>
   let imgU32 = new Uint32Array(imgData.data.buffer);
 
   let rotation = parseInt(localStorage.getItem('fb_rot') || '0', 10) % 360;
-  let smooth = localStorage.getItem('fb_smooth') === '1';
+  let smooth = localStorage.getItem('fb_smooth') !== '0';  // Smooth unless the user chose crisp
   let paused = false;
   let ws = null;
   let reconnectTimer = null;
