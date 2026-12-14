@@ -21,6 +21,7 @@ public:
     Threshold threshold_channel;
     Threshold threshold_energy;
     Threshold threshold_branching;
+    double half_life_days = 0;
 
     IsoProfile(const Isotope isotope);
     static const char* name(const Isotope isotope) { return s_enum_isotope.valueToKey(isotope); }

@@ -34,6 +34,10 @@ constexpr int HW_CHSIZE = 2048;
 
 constexpr int BINSIZE = 850;
 
+// Size limit of one log file. One old copy (".1") is kept, so each log uses at most twice this size.
+constexpr long long MAX_APP_LOG_SIZE      = 10LL * 1024 * 1024; // ndt.log
+constexpr long long MAX_SPECTRUM_LOG_SIZE = 50LL * 1024 * 1024; // NDT_Specs.text
+
 constexpr double CS137_PEAK1 = 32.0;
 constexpr double CS137_PEAK2 = 661.66;
 constexpr double K40_PEAK = 1461;
@@ -52,6 +56,7 @@ constexpr const char* BACKGROUND_TAG = "BackgroundScreen";
 constexpr const char* SPECTRUMVIEW_TAG = "SpectrumScreen";
 constexpr const char* CALIBRATION_TAG = "CalibrationScreen";
 constexpr const char* CHOICE_TAG  = "ChoiceDlg";
+constexpr const char* VALUE_EDIT_TAG = "ValueEditDlg";
 constexpr const char* ACQ_TIME_TAG = "AcqTimeDlg";
 constexpr const char* EVENTS_TAG = "EventList";
 constexpr const char* EVENT_DETAIL_TAG = "EventDetailScreen";

@@ -74,6 +74,8 @@ set(PROJECT_SOURCES
         widget/ChoicesDialog.h
         widget/ChoicesDialog.cpp
         widget/ChoicesDialog.ui
+        widget/ValueEditDialog.h
+        widget/ValueEditDialog.cpp
         widget/settingitemdelegate.h
         widget/settingitemdelegate.cpp
         widget/SpectrumView.h

@@ -29,6 +29,7 @@ void appendSpectrumLog(const std::shared_ptr<Spectrum>& spc) {
     const auto dirPath = ComponentManager::instance().dataDir();
     QDir().mkpath(dirPath);
 
+    nucare::rotateLogFile(spectrumLogPath(), nucare::MAX_SPECTRUM_LOG_SIZE);
     QFile f(spectrumLogPath());
     if (!f.open(QIODevice::WriteOnly | QIODevice::Append | QIODevice::Text)) {
         nucare::logW() << "Failed to open spectrum log file:" << spectrumLogPath();

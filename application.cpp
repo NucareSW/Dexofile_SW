@@ -5,6 +5,9 @@
 #include <QStyleFactory>  // For QStyleFactory
 #include <QFile>
 #include <QTextStream>
+#include <QMutex>
+#include "config.h"
+#include "util/util.h"
 #include <iostream>
 
 namespace nucare {
@@ -15,7 +18,12 @@ void customLogHandler(QtMsgType type, const QMessageLogContext &context, const Q
     cerrStream << msg << Qt::endl;
 
     // Log to file
-    QFile logFile("/root/ndt.log");
+    static QMutex mutex; // Called from several threads
+    QMutexLocker  locker(&mutex);
+
+    const QString logPath = "/root/ndt.log";
+    rotateLogFile(logPath, MAX_APP_LOG_SIZE);
+    QFile logFile(logPath);
     if (logFile.open(QIODevice::WriteOnly | QIODevice::Append)) {
         QTextStream logStream(&logFile);
         logStream << msg << Qt::endl;
