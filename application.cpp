@@ -97,9 +97,9 @@ void Application::startScreenStream()
 
     auto process = new QProcess(this);
     process->setProcessChannelMode(QProcess::MergedChannels);
-    connect(process, &QProcess::readyRead, process, [process]() {
-        logI() << "[ScreenStream]" << QString::fromUtf8(process->readAll()).trimmed();
-    });
+    m_screenStream = process;
+    connect(process, &QProcess::readyRead, this, &Application::readScreenStream);
+    connect(process, &QProcess::started, this, &Application::sendMeasurementState);
 
     // --exit-with-parent: the script also ends if the app is killed or crashes
     auto start = [process, script]() { process->start("python3", {script, "--exit-with-parent"}); };
@@ -110,6 +110,32 @@ void Application::startScreenStream()
         }
     });
     start();
+}
+
+void Application::readScreenStream()
+{
+    while (m_screenStream->canReadLine()) {
+        const QString line = QString::fromUtf8(m_screenStream->readLine()).trimmed();
+        logI() << "[ScreenStream]" << line;
+        if (line == "@start") {
+            emit measurementStartRequested();
+        } else if (line == "@stop") {
+            emit measurementStopRequested();
+        }
+    }
+}
+
+void Application::setMeasurementState(const QString& state)
+{
+    m_measurementState = state;
+    sendMeasurementState();
+}
+
+void Application::sendMeasurementState()
+{
+    if (m_screenStream && m_screenStream->state() == QProcess::Running) {
+        m_screenStream->write(m_measurementState.toUtf8() + '\n');
+    }
 }
 
 } // namespace nucare

@@ -19,6 +19,11 @@ Text Messages (JSON):
   Server -> Client on connect: {"hello": true, "w": 240, "h": 320, "bpp": 16, "fmt": "rgb565", "fps": 12}
   Client -> Server:            {"ping": <timestamp_ms>}  -> echoed as {"pong": <timestamp_ms>}
   Client -> Server:            {"cmd": "keyframe"}       -> triggers immediate full keyframe
+  Client -> Server:            {"cmd": "start"|"stop"}   -> starts / stops the measurement
+  Server -> Client:            {"state": "Idle"}         -> measurement state, null if NDT is not connected
+
+With --exit-with-parent, NDT is at the other end of stdin / stdout: it writes the measurement state as a
+line to stdin, and reads the lines "@start" and "@stop" from stdout.
 """
 
 import argparse
@@ -26,11 +31,13 @@ import asyncio
 import base64
 import fcntl
 import hashlib
+import ipaddress
 import json
 import os
 import signal
 import socket
 import struct
+import sys
 import time
 import zlib
 from urllib.parse import parse_qs, urlparse
@@ -153,6 +160,9 @@ HTML_VIEWER = r"""<!DOCTYPE html>
   }
   button:active { transform: scale(0.96); background: #26334a; }
   button.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+  button.start { background: #15803d; border-color: #15803d; color: #fff; }
+  button.stop { background: #b91c1c; border-color: #b91c1c; color: #fff; }
+  button:disabled { opacity: 0.35; cursor: default; }
   button.active { border-color: var(--accent); color: #93c5fd; }
 </style>
 </head>
@@ -163,6 +173,7 @@ HTML_VIEWER = r"""<!DOCTYPE html>
       <span id="titleText">Dexofile</span>
     </div>
     <div class="stats">
+      <span class="pill"><b id="sState">--</b></span>
       <span class="pill"><b id="sFps">0</b> FPS</span>
       <span class="pill"><b id="sBw">0</b> KB/s</span>
       <span class="pill">RTT <b id="sRtt">--</b> ms</span>
@@ -183,6 +194,8 @@ HTML_VIEWER = r"""<!DOCTYPE html>
     <button id="btnRefresh">Refresh</button>
     <button id="btnPause">Pause</button>
     <button id="btnFull">Fullscreen</button>
+    <button id="btnStart" class="start" disabled>Start</button>
+    <button id="btnStop" class="stop" disabled>Stop</button>
   </footer>
 
 <script>
@@ -204,6 +217,23 @@ HTML_VIEWER = r"""<!DOCTYPE html>
   const btnRefresh = document.getElementById('btnRefresh');
   const btnPause = document.getElementById('btnPause');
   const btnFull = document.getElementById('btnFull');
+
+  const btnStart = document.getElementById('btnStart');
+  const btnStop = document.getElementById('btnStop');
+
+  // Measurement state of the device. null: unknown, both buttons are off
+  function setMeasurement(state) {
+    document.getElementById('sState').textContent = state || '--';
+    btnStart.disabled = state !== 'Idle';
+    btnStop.disabled = !state || state === 'Idle';
+  }
+  function sendMeasurementCmd(cmd) {
+    if (ws && ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ cmd }));
+  }
+  btnStart.onclick = () => sendMeasurementCmd('start');
+  btnStop.onclick = () => {
+    if (confirm('Stop the measurement? The current result will be lost.')) sendMeasurementCmd('stop');
+  };
 
   // Precompute RGB565 -> 32-bit little-endian ABGR lookup table (instant pixel conversion!)
   const rgb565Lut = new Uint32Array(65536);
@@ -393,6 +423,8 @@ HTML_VIEWER = r"""<!DOCTYPE html>
           const msg = JSON.parse(ev.data);
           if (msg.pong) {
             elRtt.textContent = Math.max(1, Date.now() - msg.pong);
+          } else if ('state' in msg) {
+            setMeasurement(msg.state);
           } else if (msg.hello) {
             if (msg.name) {
               deviceName = msg.name;
@@ -421,6 +453,7 @@ HTML_VIEWER = r"""<!DOCTYPE html>
       clearInterval(pingTimer);
       sock.close();
       failures++;
+      setMeasurement(null);
       setStatus('err', 'Disconnected — reconnecting...');
       reconnectTimer = setTimeout(connect, 1500);
     };
@@ -483,6 +516,23 @@ def build_ws_frame(opcode: int, payload: bytes) -> bytes:
         header.append(127)
         header.extend(struct.pack("!Q", n))
     return bytes(header) + payload
+
+
+def is_trusted_origin(origin: str, names) -> bool:
+    """
+    A page of another web site must not control the device from the user's browser. Only this viewer may:
+    opened by the device's name or by an IP (perhaps an old one). No origin: not a browser.
+    """
+    if not origin:
+        return True
+    host = urlparse(origin).hostname or ""
+    if host in names:
+        return True
+    try:
+        ipaddress.ip_address(host)
+        return True
+    except ValueError:
+        return False
 
 
 def pack_video_packet(ftype: int, enc: int, x: int, y: int, w: int, h: int, seq: int, payload: bytes) -> bytes:
@@ -596,11 +646,13 @@ class MdnsResponder:
 
 
 class WSClient:
-    def __init__(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter, peer: str, use_zlib: bool):
+    def __init__(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter, peer: str, use_zlib: bool,
+                 can_control: bool):
         self.reader = reader
         self.writer = writer
         self.peer = peer
         self.use_zlib = use_zlib
+        self.can_control = can_control
         self.needs_keyframe = True
         self.closed = False
         self._drain_lock = asyncio.Lock()
@@ -655,6 +707,20 @@ class FramebufferStreamer:
         self.stop_event = asyncio.Event()
         self._last_frame: bytes | None = None
         self.mdns: MdnsResponder | None = None
+        self.measurement_state: str | None = None  # None: not started by NDT, no control
+
+    async def read_measurement_state(self):
+        """NDT writes one line to stdin every time the measurement state changes."""
+        reader = asyncio.StreamReader()
+        await asyncio.get_running_loop().connect_read_pipe(
+            lambda: asyncio.StreamReaderProtocol(reader), sys.stdin)
+        while line := await reader.readline():
+            self.measurement_state = line.decode("utf-8", "replace").strip() or None
+            for client in list(self.clients):
+                self.send_measurement_state(client)
+
+    def send_measurement_state(self, client):
+        client.send_text(json.dumps({"state": self.measurement_state if client.can_control else None}))
 
     def _compute_dirty_strips(self, curr: bytes, prev: bytes):
         """Find changed horizontal strips (bytes slices compare with memcmp, memoryview doesn't)."""
@@ -822,6 +888,7 @@ class FramebufferStreamer:
                 "fps": self.fps,
                 "name": self.mdns.name if self.mdns else None,
             }))
+            self.send_measurement_state(client)
             await client.drain()
 
             while not client.closed and not self.stop_event.is_set():
@@ -858,6 +925,10 @@ class FramebufferStreamer:
                             await client.drain()
                         elif msg.get("cmd") == "keyframe":
                             client.needs_keyframe = True
+                        elif msg.get("cmd") in ("start", "stop"):
+                            if client.can_control and self.measurement_state:
+                                print(f"[CTRL] {msg['cmd']} from {client.peer}", flush=True)
+                                print(f"@{msg['cmd']}", flush=True)  # Read by NDT
                     except Exception:
                         pass
         except (asyncio.IncompleteReadError, asyncio.TimeoutError, OSError):
@@ -915,7 +986,9 @@ class FramebufferStreamer:
             await writer.drain()
 
             use_zlib = (qs.get("enc", ["zlib"])[0].lower() != "raw")
-            client = WSClient(reader, writer, peer, use_zlib=use_zlib)
+            names = (MDNS_SHORT_NAME, self.mdns.name if self.mdns else None)
+            client = WSClient(reader, writer, peer, use_zlib=use_zlib,
+                              can_control=is_trusted_origin(headers.get("origin", ""), names))
             await self.handle_ws_client(client)
             return
 
@@ -989,6 +1062,7 @@ async def main():
     cap_task = asyncio.create_task(streamer.capture_loop())
     streamer.mdns = MdnsResponder(args.port)
     mdns_task = asyncio.create_task(streamer.mdns.run())
+    state_task = asyncio.create_task(streamer.read_measurement_state()) if args.exit_with_parent else None
 
     print(
         f"[READY] FB={args.fb} ({streamer.info['w']}x{streamer.info['h']} {streamer.info['bpp']}bpp) "
@@ -1004,6 +1078,8 @@ async def main():
     streamer.stop_event.set()
     server.close()
     mdns_task.cancel()
+    if state_task:
+        state_task.cancel()
     await cap_task  # Raises if the capture failed, so the process exits with an error
 
 

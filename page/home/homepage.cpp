@@ -1,4 +1,5 @@
 #include "homepage.h"
+#include "application.h"
 #include "ui_homepage.h"  // Generated UI header
 #include "component/settingmanager.h"
 #include "component/SpectrumAccumulator.h"
@@ -77,6 +78,20 @@ HomePage::HomePage(QWidget* parent) : BaseScreen(tag::HOME_TAG, parent), ui(new 
     settingMgr->subscribeKey(SettingManager::KEY_NDT_SRC, static_cast<QObject*>(this), [this](SettingManager* mgr, auto) {
         setIsotope(mgr->getNdtSource());
     });
+
+    // Start / Stop button of the live screen page
+    if (auto app = qobject_cast<nucare::Application*>(qApp)) {
+        connect(app, &nucare::Application::measurementStartRequested, this, &HomePage::start);
+        connect(app, &nucare::Application::measurementStopRequested, this, &HomePage::stop);
+        connect(m_accumulator.get(), &SpectrumAccumulator::stateChanged, app, [this, app]() {
+            switch (getState()) {
+            case AccumulatorState::Idle: app->setMeasurementState("Idle"); break;
+            case AccumulatorState::Waiting: app->setMeasurementState("Waiting"); break;
+            case AccumulatorState::Measuring: app->setMeasurementState("Measuring"); break;
+            case AccumulatorState::Completed: app->setMeasurementState("Completed"); break;
+            }
+        });
+    }
 
     stateChanged(getState());
 }
